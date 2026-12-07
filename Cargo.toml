@@ -14,8 +14,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 # ring instead of reqwest's default aws-lc-rs crypto provider: much smaller.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tokio = { version = "1.54.1", features = ["rt", "macros", "signal", "time", "net"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt", "macros", "signal", "net"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

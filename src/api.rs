@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -10,35 +16,28 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::watch;
 use tower_http::trace::{DefaultOnFailure, TraceLayer};
-use tracing::Level;
+use tracing::{Level, debug, info, warn};
 
-use crate::upstream::Lot;
+use crate::upstream::{self, Lot};
 
-#[derive(Debug, Default)]
-pub struct Snapshot {
-    pub lots: Vec<Lot>,
-    pub last_success: Option<DateTime<Utc>>,
-    pub last_attempt: Option<DateTime<Utc>>,
-    pub last_error: Option<String>,
-    pub failing_since: Option<DateTime<Utc>>,
-}
-
+/// Every request is answered from a fresh upstream fetch; nothing is cached.
 #[derive(Clone)]
 pub struct AppState {
-    pub snapshot: watch::Receiver<Snapshot>,
+    pub client: reqwest::Client,
+    pub upstream_url: Arc<str>,
     pub stale_after: Duration,
+    /// Only so an outage is logged once, not on every request.
+    pub upstream_failing: Arc<AtomicBool>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/api/v1/status", get(status))
         .route("/api/v1/lots", get(list_lots))
         .route("/api/v1/lots/{slug}", get(get_lot))
-        // Our only error responses are 503 (no data yet) and 404, both expected and
-        // already covered by the poller's logs, so don't log them at ERROR.
+        // Error responses are 404 and 502; upstream failures are already logged
+        // (once per outage) by `fetch`, so don't log each one at ERROR.
         .layer(TraceLayer::new_for_http().on_failure(DefaultOnFailure::new().level(Level::DEBUG)))
         .with_state(state)
 }
@@ -64,50 +63,53 @@ impl<'a> LotView<'a> {
     }
 }
 
+#[derive(Serialize)]
+struct LotsView<'a> {
+    lots: Vec<LotView<'a>>,
+}
+
 fn error(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
-async fn status(State(st): State<AppState>) -> Response {
-    let s = st.snapshot.borrow();
-    Json(json!({
-        "upstream_ok": s.last_success.is_some() && s.last_error.is_none(),
-        "last_success": s.last_success,
-        "last_attempt": s.last_attempt,
-        "last_error": s.last_error,
-        "failing_since": s.failing_since,
-        "lots": s.lots.len(),
-    }))
-    .into_response()
+impl AppState {
+    async fn fetch(&self) -> Result<Vec<Lot>, Response> {
+        match upstream::fetch(&self.client, &self.upstream_url).await {
+            Ok(lots) => {
+                if self.upstream_failing.swap(false, Relaxed) {
+                    info!("upstream recovered");
+                }
+                Ok(lots)
+            }
+            Err(e) => {
+                if self.upstream_failing.swap(true, Relaxed) {
+                    debug!("upstream still failing: {e:#}");
+                } else {
+                    warn!("upstream fetch failed: {e:#}");
+                }
+                Err(error(StatusCode::BAD_GATEWAY, &format!("upstream: {e:#}")))
+            }
+        }
+    }
 }
 
-async fn list_lots(State(st): State<AppState>) -> Response {
-    let s = st.snapshot.borrow();
-    if s.last_success.is_none() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no data fetched from upstream yet",
-        );
-    }
+async fn list_lots(State(st): State<AppState>) -> Result<Response, Response> {
+    let lots = st.fetch().await?;
     let now = Utc::now();
-    let lots: Vec<_> = s
-        .lots
+    let lots = lots
         .iter()
         .map(|l| LotView::new(l, now, st.stale_after))
         .collect();
-    Json(json!({ "fetched_at": s.last_success, "lots": lots })).into_response()
+    Ok(Json(LotsView { lots }).into_response())
 }
 
-async fn get_lot(State(st): State<AppState>, Path(slug): Path<String>) -> Response {
-    let s = st.snapshot.borrow();
-    if s.last_success.is_none() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no data fetched from upstream yet",
-        );
-    }
-    match s.lots.iter().find(|l| l.slug() == slug) {
-        Some(l) => Json(LotView::new(l, Utc::now(), st.stale_after)).into_response(),
-        None => error(StatusCode::NOT_FOUND, "unknown lot"),
+async fn get_lot(
+    State(st): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, Response> {
+    let lots = st.fetch().await?;
+    match lots.iter().find(|l| l.slug() == slug) {
+        Some(l) => Ok(Json(LotView::new(l, Utc::now(), st.stale_after)).into_response()),
+        None => Err(error(StatusCode::NOT_FOUND, "unknown lot")),
     }
 }
