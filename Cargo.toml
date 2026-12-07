@@ -5,21 +5,25 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-axum = "0.8.9"
-chrono = { version = "0.4.45", features = ["serde"] }
-chrono-tz = "0.10.4"
-clap = { version = "4.6.10", features = ["derive", "env"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+chrono = { version = "0.4.45", default-features = false, features = ["now", "serde"] }
+# Only Europe/Warsaw is compiled in, see CHRONO_TZ_TIMEZONE_FILTER in .cargo/config.toml.
+chrono-tz = { version = "0.10.4", features = ["filter-by-regex"] }
+envy = "0.4.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+# ring instead of reqwest's default aws-lc-rs crypto provider: much smaller.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-slug = "0.1.6"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "signal", "time", "net"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
-tracing-panic = "0.1.4"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
+# Optimized for binary size; build time doesn't matter for this project.
 [profile.release]
+opt-level = "z"
 lto = true
 codegen-units = 1
+panic = "abort" # any panic exits the process, so the supervisor restarts it
 strip = true

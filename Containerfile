@@ -1,21 +1,15 @@
-FROM docker.io/lukemathwalker/cargo-chef:0.1.78-rust-1.100-trixie AS chef
+# musl target: the binary is fully static, so the runtime image needs no libc.
+FROM docker.io/library/rust:1.100-alpine3.24 AS build
+RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
-
-FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-RUN cargo chef prepare --recipe-path recipe.json
-
-FROM chef AS build
-COPY --from=planner /src/recipe.json .
-# Dependencies only: this layer stays cached until Cargo.toml/Cargo.lock change.
-RUN cargo chef cook --release --locked --recipe-path recipe.json
-COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 COPY src ./src
 RUN cargo build --release --locked
 
-# glibc + CA certificates + nonroot user (65532), no shell or package manager.
-FROM gcr.io/distroless/cc-debian13:nonroot
-COPY --from=build /src/target/release/parking-data-proxy /usr/local/bin/
+FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /src/target/release/parking-data-proxy /
+USER 65532:65532
 EXPOSE 8096
-ENTRYPOINT ["/usr/local/bin/parking-data-proxy"]
+ENTRYPOINT ["/parking-data-proxy"]

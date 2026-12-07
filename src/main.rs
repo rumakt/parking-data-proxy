@@ -1,56 +1,70 @@
 mod api;
 mod upstream;
 
-use std::{collections::BTreeMap, io::IsTerminal, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use chrono::Utc;
-use clap::Parser;
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::watch,
     time::{MissedTickBehavior, interval},
 };
 use tracing::{debug, info, level_filters::LevelFilter, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{filter::Targets, prelude::*};
 
 use crate::api::{AppState, Snapshot};
 
-/// Polls gd.zaparkuj.pl and serves the parking data as a REST API.
-#[derive(Parser, Debug, Clone)]
-#[command(version)]
+/// Read from env vars of the same name in upper case (LISTEN_ADDR, ...).
+#[derive(serde::Deserialize, Debug, Clone)]
+#[serde(default)]
 struct Config {
-    #[arg(long, env, default_value = "0.0.0.0:8096")]
     listen_addr: SocketAddr,
-    #[arg(long, env, default_value = "https://gd.zaparkuj.pl/api/spots.php")]
     upstream_url: String,
-    #[arg(long, env, default_value_t = 60)]
     poll_interval_s: u64,
-    #[arg(long, env, default_value_t = 10)]
     upstream_timeout_s: u64,
     /// A lot the operator hasn't updated for this long is reported as stale.
-    #[arg(long, env, default_value_t = 900)]
     stale_after_s: u64,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::builder()
-                .with_default_directive(LevelFilter::INFO.into())
-                .from_env_lossy(),
-        )
-        // No colour escapes when stdout goes to journald / podman logs.
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
-    std::panic::set_hook(Box::new(tracing_panic::panic_hook));
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen_addr: SocketAddr::from(([0, 0, 0, 0], 8096)),
+            upstream_url: "https://gd.zaparkuj.pl/api/spots.php".into(),
+            poll_interval_s: 60,
+            upstream_timeout_s: 10,
+            stale_after_s: 900,
+        }
+    }
+}
 
-    let cfg = Config::parse();
+// One poll a minute and a few requests: a single thread is plenty.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    // RUST_LOG takes `level` or `level,target=level,...` (no span/regex filters).
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(filter)
+        .init();
+    // Logs the panic before `panic = "abort"` ends the process.
+    std::panic::set_hook(Box::new(|info| tracing::error!("{info}")));
+    // ring is deprecated only for lacking post-quantum key exchange, which is
+    // irrelevant for fetching public parking counts; aws-lc-rs adds ~0.4 MB.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("installing rustls crypto provider");
+
+    let cfg: Config = envy::from_env()?;
     info!(?cfg, "starting v{}", env!("CARGO_PKG_VERSION"));
 
     let (tx, rx) = watch::channel(Snapshot::default());
-    let poller = tokio::spawn(poll(tx, cfg.clone()));
+    tokio::spawn(poll(tx, cfg.clone()));
 
     let state = AppState {
         snapshot: rx,
@@ -58,15 +72,9 @@ async fn main() -> Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(cfg.listen_addr).await?;
     info!("listening on {}", cfg.listen_addr);
-    let server =
-        axum::serve(listener, api::router(state)).with_graceful_shutdown(shutdown_signal());
-
-    tokio::select! {
-        res = server.into_future() => res?,
-        // The poller never returns. If it panics, exit non-zero so the supervisor
-        // restarts us instead of serving frozen data forever.
-        _ = poller => bail!("polling task died"),
-    }
+    axum::serve(listener, api::router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     info!("shut down");
     Ok(())
 }

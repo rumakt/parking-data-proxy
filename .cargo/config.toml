@@ -1,0 +1,3 @@
+[env]
+# chrono-tz `filter-by-regex`: compile in only the timezone upstream uses.
+CHRONO_TZ_TIMEZONE_FILTER = "Europe/Warsaw"

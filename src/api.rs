@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
-use tower_http::trace::TraceLayer;
+use tower_http::trace::{DefaultOnFailure, TraceLayer};
+use tracing::Level;
 
 use crate::upstream::Lot;
 
@@ -36,7 +37,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/status", get(status))
         .route("/api/v1/lots", get(list_lots))
         .route("/api/v1/lots/{slug}", get(get_lot))
-        .layer(TraceLayer::new_for_http())
+        // Our only error responses are 503 (no data yet) and 404, both expected and
+        // already covered by the poller's logs, so don't log them at ERROR.
+        .layer(TraceLayer::new_for_http().on_failure(DefaultOnFailure::new().level(Level::DEBUG)))
         .with_state(state)
 }
 

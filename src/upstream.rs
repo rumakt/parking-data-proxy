@@ -23,8 +23,27 @@ pub struct Lot {
 }
 
 impl Lot {
+    /// "Kampus Grunwaldzki Uniwersytetu" -> "kampus-grunwaldzki-uniwersytetu".
+    /// Folds Polish letters by hand: the `slug` crate's full Unicode
+    /// transliteration table would add ~0.4 MB to the binary.
     pub fn slug(&self) -> String {
-        slug::slugify(&self.name)
+        let folded: String = (self.name.to_lowercase().chars())
+            .map(|c| match c {
+                'ą' => 'a',
+                'ć' => 'c',
+                'ę' => 'e',
+                'ł' => 'l',
+                'ń' => 'n',
+                'ó' => 'o',
+                'ś' => 's',
+                'ź' | 'ż' => 'z',
+                c => c,
+            })
+            .collect();
+        let words: Vec<_> = (folded.split(|c: char| !c.is_ascii_alphanumeric()))
+            .filter(|w| !w.is_empty())
+            .collect();
+        words.join("-")
     }
 
     pub fn age(&self, now: DateTime<Utc>) -> TimeDelta {
@@ -103,6 +122,8 @@ mod tests {
 
     #[test]
     fn polish_slugs() {
-        assert_eq!(slug::slugify("Żółta Łąka -- P1"), "zolta-laka-p1");
+        let mut l = lot("2026-01-01 00:00:00").unwrap();
+        l.name = "  Żółta Łąka -- P1 ".into();
+        assert_eq!(l.slug(), "zolta-laka-p1");
     }
 }
