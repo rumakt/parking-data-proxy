@@ -4,7 +4,6 @@ mod upstream;
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Result;
-use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, level_filters::LevelFilter};
 use tracing_subscriber::{filter::Targets, prelude::*};
 
@@ -75,11 +74,33 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Ctrl+C or SIGTERM (`podman stop`, systemd, launchd).
+#[cfg(unix)]
 async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
     let mut term = signal(SignalKind::terminate()).expect("installing SIGTERM handler");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+    }
+    info!("shutting down");
+}
+
+/// Ctrl+C, Ctrl+Break, closing the console window, or system shutdown.
+#[cfg(windows)]
+async fn shutdown_signal() {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+
+    let mut interrupt = ctrl_c().expect("installing Ctrl+C handler");
+    let mut brk = ctrl_break().expect("installing Ctrl+Break handler");
+    let mut close = ctrl_close().expect("installing console close handler");
+    let mut shutdown = ctrl_shutdown().expect("installing shutdown handler");
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
     }
     info!("shutting down");
 }
